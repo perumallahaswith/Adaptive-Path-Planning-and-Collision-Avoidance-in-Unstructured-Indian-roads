@@ -1,62 +1,89 @@
 # Adaptive Path Planning and Collision Avoidance in Unstructured Indian Roads
 
-> An SIH 2026 simulation prototype for explaining how an autonomous vehicle can perceive, plan, and react in mixed and imperfect Indian road environments.
+> An SIH 2026 research and simulation prototype for investigating perception, planning, and collision avoidance in mixed, imperfect Indian-road environments.
 
-This repository combines two complementary implementations:
+The project combines a MATLAB closed-loop driving stack with an interactive Three.js digital twin. It models scenarios such as cattle crossings, dense markets, unmarked village roads, two-wheelers filtering through traffic, stalled vehicles, road hazards, and adverse weather.
 
-- A **MATLAB closed-loop simulation pipeline** for perception, prediction, behavioral decisions, trajectory planning, and vehicle control.
-- A **browser-based Three.js digital twin** that lets reviewers explore representative road scenarios interactively.
+It is a research and demonstration project, **not** a road-tested, safety-certified, or production autonomous-driving system.
 
-It models situations such as cattle crossings, dense markets, unmarked village roads, two-wheelers filtering through traffic, stalled vehicles, road hazards, and poor weather. It is a research and demonstration project: it is **not** a road-tested, safety-certified, or production autonomous-driving system.
+## What's new: fine-tuned YOLOv8 camera perception
+
+The browser simulator can now render a forward-facing camera frame and submit that image to a **local, fine-tuned YOLOv8 model**. The overlay shows returned boxes and confidence scores for these project classes:
+
+`pothole`, `autorickshaw`, `two_wheeler`, `cattle`, `pushcart`, and `pedestrian`.
+
+- The API is `POST /api/perception/detect` and accepts only a JPEG or PNG frame (up to 2 MB).
+- The selected checkpoint is `perception/models/best.pt`. Set `SIH_YOLO_WEIGHTS` before server start to use another trusted local checkpoint.
+- The service also runs local `yolov8n.pt` COCO weights, when available, so common road classes not represented by the six-class fine-tuned head are retained. Same-class overlaps are deduplicated.
+- The fine-tuned model and all inference run locally; camera frames are not uploaded to a third party.
+- If the optional AI dependencies or local API are unavailable, the simulator still shows the rendered forward-camera view and labels YOLO as unavailable. Static hosting does not provide inference.
+
+The live planner remains intentionally independent of YOLO results: it continues to use the deterministic simulator sensor/actor state. This makes the model a visual perception experiment rather than an unsupported safety input. See [perception/README.md](perception/README.md) for dataset provenance, measured limitations, and the exact training workflow.
 
 ## Highlights
 
 - Fifteen configurable unstructured-road scenarios.
+- A local fine-tuned YOLOv8 forward-camera overlay, with an optional pretrained COCO companion model.
 - Multi-sensor fusion, track prediction, and a behavioral finite-state machine.
 - Quintic candidate-trajectory generation with curvature, risk, smoothness, progress, and offset costs.
 - Emergency-stop and safe-stop fallbacks when no feasible path exists.
 - Stanley lateral control, longitudinal speed control, and a bicycle-model vehicle plant.
-- A self-contained WebGL dashboard with scenario controls, telemetry, camera views, weather modes, and a simulated ADAS feed.
+- A WebGL dashboard with scenario controls, telemetry, weather modes, camera views, and a live local-inference status.
 
 ## Architecture
 
 ```text
-Scenario actors
-    -> perception and sensor fusion
-    -> agent tracking and prediction
-    -> behavioral state machine
-    -> candidate trajectory planner
-    -> steering and speed controllers
-    -> bicycle-model vehicle plant
-    -> telemetry, metrics, and browser visualization
+Forward camera render ──> local YOLOv8 endpoint ──> visual detection overlay
+                                                           │
+Scenario actors ──> simulator sensor model ──> tracking and prediction
+                                                   │
+                                                   v
+                                      behavioral state machine
+                                                   │
+                                                   v
+                                   trajectory planner and controllers
+                                                   │
+                                                   v
+                                     bicycle-model vehicle and telemetry
 ```
 
-The MATLAB entry point is [`src/run_full_pipeline.m`](src/run_full_pipeline.m). The interactive frontend lives in [`simulator/`](simulator/), while [`server/bridge_server.py`](server/bridge_server.py) optionally serves it with FastAPI, WebSockets, scenario data, benchmark metrics, and a local MATLAB trigger.
+The YOLO path is deliberately display-only in this prototype. The MATLAB entry point is [src/run_full_pipeline.m](src/run_full_pipeline.m); the frontend is in [simulator/](simulator/); the FastAPI/WebSocket bridge is [server/bridge_server.py](server/bridge_server.py).
 
 ## Quick start
 
-### Interactive browser simulator
+### Simulator only
 
-The simulator can run locally with Python 3.10 or later. From the repository root:
-
-```powershell
-python run_simulator.py
-```
-
-The launcher selects a free local port and opens the simulator. It uses the FastAPI server when the optional dependencies are installed; otherwise it falls back to a static local server.
-
-To enable the API and WebSocket bridge explicitly:
+The browser simulator runs without MATLAB or the YOLO packages:
 
 ```powershell
 python -m pip install -r requirements.txt
-python -m uvicorn server.bridge_server:app --host 127.0.0.1 --port 8000
+python run_simulator.py
 ```
 
-Then open <http://127.0.0.1:8000/simulator/>.
+The launcher selects a free local port and opens the simulator. It uses FastAPI when available and otherwise falls back to a static server. The static fallback cannot serve the YOLO endpoint.
+
+### Simulator with the fine-tuned YOLOv8 overlay
+
+Use Python 3.10+ and run the server from the environment where Ultralytics is installed. The commands below install CPU PyTorch; the current inference service runs on CPU.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+.\.venv\Scripts\python.exe -m pip install -r perception\requirements.txt
+.\.venv\Scripts\python.exe run_simulator.py
+```
+
+Open the port printed by the launcher. The camera panel will show `YOLOv8 fine-tuned (experimental)` after a successful response. For a fixed development port:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn server.bridge_server:app --host 127.0.0.1 --port 8000
+```
+
+Then open <http://127.0.0.1:8000/simulator/>. Do not load untrusted `.pt` checkpoint files.
 
 ### MATLAB pipeline
 
-The MATLAB workflows require MATLAB and the toolboxes used by the scenario scripts, including Automated Driving Toolbox.
+MATLAB workflows require MATLAB plus the toolboxes used by the scenario scripts, including Automated Driving Toolbox.
 
 ```matlab
 addpath(genpath('src'));
@@ -71,44 +98,48 @@ To run one scenario:
 history = run_full_pipeline('cattle_crossing');
 ```
 
-The browser demo is useful without MATLAB. The **Run MATLAB Suite** control, however, is intended only for a trusted local machine with MATLAB installed.
+## Validate the YOLO feature
+
+Prepare the dataset and synthetic samples described in [perception/README.md](perception/README.md), then start the FastAPI server on port 8000 and run:
+
+```powershell
+.\.venv\Scripts\python.exe perception\evaluate.py perception\models\best.pt
+.\.venv\Scripts\python.exe tests\verify_yolo_perception.py
+.\.venv\Scripts\python.exe perception\yolo_camera_browser_test.py
+```
+
+The endpoint smoke test checks known synthetic frames; the browser check confirms that the live camera calls the API, draws returned boxes, expires stale results, and keeps rendering during inference. Read the limitations before interpreting either check as performance evidence.
 
 ## Repository layout
 
 | Path | Purpose |
 | --- | --- |
-| [`src/`](src/) | MATLAB perception, prediction, planning, decision, control, scenario, and metrics modules |
-| [`scenarios/`](scenarios/) | MATLAB scenario construction and visualization scripts |
-| [`planners/`](planners/) | Standalone adaptive path-planner implementation |
-| [`tests/`](tests/) | MATLAB regression tests |
-| [`simulator/`](simulator/) | Self-contained Three.js/WebGL interactive simulator |
-| [`server/`](server/) | Optional FastAPI and WebSocket bridge |
-| [`datasets/`](datasets/) | Sample imagery, annotations, agent catalog, and synthetic logs |
-| [`docs/`](docs/) | Architecture, benchmark, implementation, and viva documentation |
+| [src/](src/) | MATLAB perception, prediction, planning, decision, control, scenario, and metrics modules |
+| [scenarios/](scenarios/) | MATLAB scenario construction and visualization scripts |
+| [planners/](planners/) | Standalone adaptive path-planner implementation |
+| [perception/](perception/) | YOLOv8 service, data preparation, training, evaluation, checkpoints, and perception notes |
+| [tests/](tests/) | MATLAB regression tests and Python YOLO/browser checks |
+| [simulator/](simulator/) | Three.js/WebGL digital twin and forward-camera UI |
+| [server/](server/) | FastAPI, WebSocket, static-file, and local inference bridge |
+| [datasets/](datasets/) | Sample imagery, annotations, hybrid datasets, agent catalog, and synthetic logs |
+| [docs/](docs/) | Architecture, benchmark, implementation, and viva documentation |
 
-## Validation and documentation
+## Fine-tuning data and limitations
 
-- MATLAB test coverage: [`tests/test_all_scenarios.m`](tests/test_all_scenarios.m), [`tests/test_path_planner.m`](tests/test_path_planner.m), and [`tests/test_perception_fusion.m`](tests/test_perception_fusion.m).
-- Browser validation utilities: [`verify_all_15_scenarios.py`](verify_all_15_scenarios.py) and [`verify_decision_matrix.py`](verify_decision_matrix.py).
-- Design and reported simulation results: [`docs/ARCHITECTURE_DIAGRAMS.md`](docs/ARCHITECTURE_DIAGRAMS.md), [`docs/BENCHMARK_RESULTS.md`](docs/BENCHMARK_RESULTS.md), and [`docs/FINAL_IMPLEMENTATION_REPORT.md`](docs/FINAL_IMPLEMENTATION_REPORT.md).
+The experimental hybrid dataset mixes local sample annotations, an IVCNZ pothole subset, optional Tuk Tuk data, and limited synthetic simulator frames. The selected checkpoint was fine-tuned from YOLOv8n on 418 images; its held-out split is small, class-imbalanced, and partly synthetic. It must not be interpreted as proof of robust detection, especially for potholes, rare classes, weather, night scenes, or real-road deployment.
 
-Reported performance values are results from the repository's documented simulation and verification workflows. They are not real-world vehicle safety claims.
+Training instructions, class mapping, checkpoint evaluation results, data provenance, and licensing notes are in [perception/README.md](perception/README.md). Reported simulation results elsewhere in the repository are not real-world vehicle safety claims.
 
 ## Deployment
 
-### Static demo: ready to deploy
+### Static demo
 
-The contents of [`simulator/`](simulator/) are static HTML, CSS, and JavaScript and can be deployed now to GitHub Pages, Netlify, or Vercel.
+The contents of [simulator/](simulator/) can be deployed to GitHub Pages, Netlify, or Vercel. Set `simulator` as the publish directory where applicable. Scenario logic and the rendered camera remain available, but the local FastAPI endpoint and YOLO inference do not run on a static host.
 
-- **GitHub Pages:** deploy the `main` branch from the repository root and use the `/simulator/` path in the published site.
-- **Netlify or Vercel:** set the publish/output directory to `simulator` and use no build command.
+### Full backend
 
-In a static deployment, the 3D simulator and its local scenario logic work. The optional WebSocket connection and the **Run MATLAB Suite** button fail gracefully because a static host cannot run Python or MATLAB.
-
-### Full backend: local/demo only until hardened
-
-Do not expose the current FastAPI bridge publicly as-is. It includes a local MATLAB execution endpoint and permissive development CORS settings. A public deployment requires a protected or removed MATLAB endpoint, restricted CORS origins, authentication, secrets management, and a host environment that is licensed and configured for MATLAB. A Python-capable platform such as Render, Railway, Fly.io, or an institutional server would be appropriate only after those changes.
+Keep the current FastAPI bridge local or on a protected demo environment. Before exposing it publicly, remove or protect the MATLAB execution endpoint, restrict CORS, add authentication and secrets management, and review model/data licenses.
 
 ## Data and licensing
 
-Dataset provenance and annotation notes are documented in [`datasets/DATASET_MANIFEST.md`](datasets/DATASET_MANIFEST.md). Review the cited source and licence terms before redistributing individual assets. No repository-wide licence has been selected yet.
+Dataset provenance and annotation notes are documented in [datasets/DATASET_MANIFEST.md](datasets/DATASET_MANIFEST.md) and [perception/README.md](perception/README.md). Review every upstream source's terms before redistributing assets or model weights. No repository-wide licence has been selected.

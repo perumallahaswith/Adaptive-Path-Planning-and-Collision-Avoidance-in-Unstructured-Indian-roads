@@ -1,190 +1,213 @@
-// Onboard Computer Vision ADAS Camera Feed with Live YOLOv8 Inference Simulation
+// Forward-camera renderer with optional local YOLOv8 inference.
+//
+// The browser sends only pixels rendered from the forward-facing camera to the
+// local API. Simulator actor state is deliberately not used to create boxes,
+// and the detector output is not fed into the planner. That keeps the digital
+// twin's ground-truth planner separate from this experimental perception view.
 class ComputerVisionHUD {
   constructor(canvasId) {
     this.canvas = document.getElementById(canvasId);
     this.ctx = this.canvas.getContext('2d');
-    
-    // Internal Canvas Resolution
     this.width = 480;
     this.height = 250;
     this.canvas.width = this.width;
     this.canvas.height = this.height;
-    
-    // Class Color Map
-    this.colorMap = {
-      4: '#ff3366', // Stray Cattle (Crimson)
-      2: '#ffb703', // Auto-Rickshaw (Electric Amber)
-      5: '#f77f00', // Tractor / Pushcart (Orange)
-      6: '#00f0ff', // Pedestrian (Cyan)
-      9: '#ffcc00', // Speed Breaker (Yellow Warning)
-      default: '#00ff88'
-    };
+
+    // Keep requests lightweight enough for a local CPU model.
+    this.frameWidth = 320;
+    this.frameHeight = 192;
+    this.camera = new THREE.PerspectiveCamera(65, this.frameWidth / this.frameHeight, 0.1, 100);
+    this.target = new THREE.WebGLRenderTarget(this.frameWidth, this.frameHeight);
+    this.pixels = new Uint8Array(this.frameWidth * this.frameHeight * 4);
+    this.frameCanvas = document.createElement('canvas');
+    this.frameCanvas.width = this.frameWidth;
+    this.frameCanvas.height = this.frameHeight;
+    this.frameContext = this.frameCanvas.getContext('2d');
+    this.imageData = this.frameContext.createImageData(this.frameWidth, this.frameHeight);
+
+    this.lastCapture = 0;
+    this.detectionInterval = 250;
+    this.maxDetectionAge = 1500;
+    this.retryDelay = 3000;
+    this.nextRequestAt = 0;
+    this.detectionFrameTime = 0;
+    this.lastInferenceMs = 0;
+    this.pending = false;
+    this.detections = [];
+    this.status = 'Waiting for YOLOv8';
+    this.generation = 0;
   }
-  
-  render(egoVehicle, obstacles, activeState, weather = 'DAY') {
-    const ctx = this.ctx;
-    const w = this.width;
-    const h = this.height;
-    
-    // Clear Background (Simulated Dark Windshield Camera Capture)
-    ctx.fillStyle = '#060a14';
-    ctx.fillRect(0, 0, w, h);
-    
-    // Simulated Rain Particle Streaks on Windshield in Rain Mode
-    if (weather === 'RAIN') {
-      ctx.fillStyle = 'rgba(180, 220, 255, 0.18)';
-      for (let i = 0; i < 35; i++) {
-        const rx = ((i * 37 + (performance.now() * 0.04)) % w);
-        const ry = ((i * 23 + (performance.now() * 0.45)) % h);
-        ctx.fillRect(rx, ry, 1.5, 14);
-      }
+
+  reset() {
+    this.generation += 1;
+    this.detections = [];
+    this.status = 'Waiting for YOLOv8';
+    this.lastCapture = 0;
+    this.detectionFrameTime = 0;
+    this.nextRequestAt = 0;
+  }
+
+  formatName(name) {
+    const names = {
+      autorickshaw: 'Auto-rickshaw',
+      two_wheeler: 'Two-wheeler',
+      pothole: 'Pothole',
+      cattle: 'Cattle',
+      pushcart: 'Pushcart',
+      pedestrian: 'Pedestrian'
+    };
+    return names[name] || String(name).replace(/_/g, ' ');
+  }
+
+  captureFrame(ego, world, obstacles) {
+    const yaw = ego.yaw || 0;
+    const front = ego.length / 2 + 0.15;
+    this.camera.position.set(
+      ego.x + front * Math.sin(yaw), ego.y + 1.35,
+      ego.z + front * Math.cos(yaw)
+    );
+    this.camera.lookAt(
+      this.camera.position.x + 35 * Math.sin(yaw), ego.y + 0.65,
+      this.camera.position.z + 35 * Math.cos(yaw)
+    );
+
+    // Do not render planner paths or risk decals into the camera pixels: they
+    // encode simulator ground truth and are not visible to a real camera.
+    const hidden = [
+      ego.group,
+      world.ribbonMesh,
+      ...(world.candidateFanLines || []),
+      ...obstacles.map(actor => actor.riskDecal)
+    ].filter(Boolean);
+    const visibility = hidden.map(item => item.visible);
+    const previousTarget = world.renderer.getRenderTarget();
+    try {
+      hidden.forEach(item => { item.visible = false; });
+      world.renderer.setRenderTarget(this.target);
+      world.renderer.render(world.scene, this.camera);
+      world.renderer.readRenderTargetPixels(
+        this.target, 0, 0, this.frameWidth, this.frameHeight, this.pixels
+      );
+    } finally {
+      world.renderer.setRenderTarget(previousTarget);
+      hidden.forEach((item, index) => { item.visible = visibility[index]; });
     }
-    
-    // 1. Draw Road Perspective Lines (Vanishing Point Horizon)
-    const horizonY = h * 0.42;
-    const vpX = w * 0.5 - (egoVehicle.steerAngle * 45); // Shifting vanishing point with steering
-    
-    // Asphalt Ground Gradient
-    const groundGrad = ctx.createLinearGradient(0, horizonY, 0, h);
-    groundGrad.addColorStop(0, '#151b28');
-    groundGrad.addColorStop(1, '#0b101c');
-    ctx.fillStyle = groundGrad;
-    ctx.fillRect(0, horizonY, w, h - horizonY);
-    
-    // Lane Marking Projections
-    ctx.strokeStyle = 'rgba(0, 240, 255, 0.25)';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([8, 8]);
-    
-    // Left oncoming edge line
-    ctx.beginPath();
-    ctx.moveTo(vpX, horizonY);
-    ctx.lineTo(15, h);
-    ctx.stroke();
-    
-    // Center divider line (Yellow dash to the driver's left)
-    ctx.strokeStyle = 'rgba(255, 204, 0, 0.45)';
-    ctx.beginPath();
-    ctx.moveTo(vpX, horizonY);
-    ctx.lineTo(w * 0.35, h);
-    ctx.stroke();
-    
-    // Right solid white shoulder line
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
-    ctx.beginPath();
-    ctx.moveTo(vpX, horizonY);
-    ctx.lineTo(w - 15, h);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    
-    // 2. Artificial Horizon & Center Reticle
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(w * 0.35, horizonY);
-    ctx.lineTo(w * 0.65, horizonY);
-    ctx.stroke();
-    
-    // Targeting Crosshairs
-    ctx.strokeStyle = 'rgba(0, 240, 255, 0.4)';
-    ctx.beginPath();
-    ctx.moveTo(w / 2 - 8, horizonY);
-    ctx.lineTo(w / 2 + 8, horizonY);
-    ctx.moveTo(w / 2, horizonY - 8);
-    ctx.lineTo(w / 2, horizonY + 8);
-    ctx.stroke();
-    
-    // 3. Project 3D Obstacles to 2D Bounding Boxes
-    const detectedTargets = [];
-    
-    obstacles.forEach(obs => {
-      const relX = obs.x - egoVehicle.x;
-      const relZ = obs.z - egoVehicle.z;
-      
-      // Must be ahead of ego vehicle and within camera field of view (max 70m)
-      if (relZ > 2.0 && relZ < 70.0) {
-        // Perspective Camera Projection
-        const fovScale = 220 / relZ;
-        const screenX = vpX - ((obs.x - egoVehicle.x) * fovScale);
-        const screenY = horizonY + (1.2 * fovScale);
-        
-        const boxW = Math.max(22, (obs.b_lat || 1.8) * fovScale * 1.1);
-        const boxH = Math.max(26, (obs.a_long || 3.0) * fovScale * 0.9);
-        
-        const bx = screenX - boxW / 2;
-        const by = screenY - boxH;
-        
-        // Check if within viewport
-        if (bx + boxW > 0 && bx < w && by + boxH > 0 && by < h) {
-          const color = this.colorMap[obs.classId] || this.colorMap.default;
-          const obsHL = obs.hL || (obs.length ? obs.length / 2 : 1.2);
-          const physicalGap = Math.max(0, relZ - (2.35 + obsHL));
-          const dist = (relZ > 0 && Math.abs(relX) < 3.2) ? physicalGap : Math.hypot(relX, relZ);
-          const relSpeed = Math.max(0.2, egoVehicle.speed - (obs.speed || 0));
-          const ttc = dist / relSpeed;
-          
-          detectedTargets.push({
-            name: obs.name,
-            classId: obs.classId,
-            dist,
-            ttc,
-            color
+
+    // WebGL readback is vertically flipped relative to a 2D canvas.
+    const rowBytes = this.frameWidth * 4;
+    for (let y = 0; y < this.frameHeight; y += 1) {
+      const source = (this.frameHeight - 1 - y) * rowBytes;
+      this.imageData.data.set(this.pixels.subarray(source, source + rowBytes), y * rowBytes);
+    }
+    this.frameContext.putImageData(this.imageData, 0, 0);
+  }
+
+  requestDetection(ego, world, obstacles, frameReady = false) {
+    const now = performance.now();
+    if (this.pending || !world || now - this.lastCapture < this.detectionInterval || now < this.nextRequestAt) return;
+
+    this.pending = true;
+    const generation = this.generation;
+    try {
+      if (!frameReady) this.captureFrame(ego, world, obstacles);
+      const frameTime = performance.now();
+      this.lastCapture = frameTime;
+      const encoded = this.frameCanvas.toDataURL('image/jpeg', 0.82).split(',')[1];
+      const binary = atob(encoded);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+      const blob = new Blob([bytes], { type: 'image/jpeg' });
+
+      (async () => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 60000);
+        try {
+          const response = await fetch('/api/perception/detect', {
+            method: 'POST',
+            headers: { 'Content-Type': 'image/jpeg' },
+            body: blob,
+            signal: controller.signal
           });
-          
-          // Draw YOLO Bounding Box Corners
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 2;
-          ctx.strokeRect(bx, by, boxW, boxH);
-          
-          // Translucent fill
-          ctx.fillStyle = `${color}18`;
-          ctx.fillRect(bx, by, boxW, boxH);
-          
-          // Class Badge Header
-          ctx.fillStyle = color;
-          ctx.fillRect(bx, by - 16, boxW, 16);
-          
-          // Label Text
-          ctx.fillStyle = '#000000';
-          ctx.font = 'bold 9px monospace';
-          ctx.fillText(`${obs.name.toUpperCase()} ${(95.5 + (obs.id % 4)).toFixed(1)}%`, bx + 4, by - 4);
-          
-          // Telemetry Footnote: Distance & TTC
-          ctx.fillStyle = color;
-          ctx.font = '8.5px monospace';
-          ctx.fillText(`${dist.toFixed(1)}m | TTC:${ttc < 10 ? ttc.toFixed(1) + 's' : 'SAFE'}`, bx, by + boxH + 11);
+          if (!response.ok) throw new Error('YOLO unavailable (HTTP ' + response.status + ')');
+          const result = await response.json();
+          if (generation !== this.generation) return;
+          this.detectionFrameTime = frameTime;
+          this.lastInferenceMs = performance.now() - frameTime;
+          this.detections = this.lastInferenceMs <= this.maxDetectionAge
+            ? (result.detections || []).map(item => ({
+              name: item.name,
+              confidence: item.confidence,
+              box: item.box
+            }))
+            : [];
+          this.status = this.lastInferenceMs > this.maxDetectionAge
+            ? 'YOLO result stale (' + Math.round(this.lastInferenceMs) + ' ms)'
+            : result.trained_for_project
+              ? 'YOLOv8 fine-tuned (experimental)'
+              : 'YOLOv8 pretrained COCO';
+          this.nextRequestAt = 0;
+        } catch (error) {
+          if (generation === this.generation) {
+            this.detections = [];
+            this.status = 'YOLO unavailable — start the local AI server';
+            this.nextRequestAt = performance.now() + this.retryDelay;
+          }
+        } finally {
+          clearTimeout(timeout);
+          this.pending = false;
         }
+      })();
+    } catch (error) {
+      this.pending = false;
+      this.detections = [];
+      this.status = 'Camera capture unavailable';
+      this.nextRequestAt = performance.now() + this.retryDelay;
+    }
+  }
+
+  render(egoVehicle, obstacles, activeState, weather = 'DAY', world = null) {
+    try {
+      if (world) {
+        // Capture continuously so the camera stays live while inference runs.
+        this.captureFrame(egoVehicle, world, obstacles);
+        this.requestDetection(egoVehicle, world, obstacles, true);
       }
-    });
-    
-    // 4. On-Screen ADAS Status Text Overlays
-    if (weather === 'RAIN') {
-      ctx.fillStyle = '#ffb703';
-      ctx.font = 'bold 9.5px monospace';
-      ctx.fillText(`CAM_01: DEGRADED (RAIN ATTENUATION) | 48% CONF`, 10, 16);
-      ctx.fillStyle = '#00f0ff';
-      ctx.fillText('[77 GHz RADAR & 3D LIDAR FUSION PRIMARY LOCK]', 10, 30);
-    } else {
-      ctx.fillStyle = 'rgba(0, 240, 255, 0.85)';
-      ctx.font = 'bold 9.5px monospace';
-      ctx.fillText(`CAM_01: 60 FPS | 1080p ADAS HDR`, 10, 16);
-      ctx.fillText('TRAVEL LANE: [RIGHT LANE (+Z)]', 10, 30);
+    } catch (error) {
+      this.detections = [];
+      this.status = 'Camera capture unavailable';
     }
-    
-    // Active Stateflow Mode Banner
-    ctx.textAlign = 'right';
-    if (activeState === 'EMERGENCY_STOP' || activeState === 'BRIDGE_STOP') {
-      ctx.fillStyle = '#ff3366';
-      ctx.fillText(`[AEB BRAKE ACTIVE]`, w - 10, 16);
-    } else if (activeState === 'INCHING') {
-      ctx.fillStyle = '#f72585';
-      ctx.fillText(`[INCHING CREEP 2.0 m/s]`, w - 10, 16);
-    } else {
+
+    const age = performance.now() - this.detectionFrameTime;
+    if (age > this.maxDetectionAge) this.detections = [];
+
+    const ctx = this.ctx;
+    ctx.fillStyle = '#060a14';
+    ctx.fillRect(0, 0, this.width, this.height);
+    ctx.drawImage(this.frameCanvas, 0, 0, this.width, this.height);
+
+    const scaleX = this.width / this.frameWidth;
+    const scaleY = this.height / this.frameHeight;
+    ctx.font = 'bold 10px monospace';
+    for (const detection of this.detections) {
+      const [x1, y1, x2, y2] = detection.box;
+      const x = x1 * scaleX;
+      const y = y1 * scaleY;
+      const width = (x2 - x1) * scaleX;
+      const height = (y2 - y1) * scaleY;
+      ctx.strokeStyle = '#00ff88';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, width, height);
       ctx.fillStyle = '#00ff88';
-      ctx.fillText(`[FSD AUTOPILOT ACTIVE]`, w - 10, 16);
+      ctx.fillText(
+        this.formatName(detection.name) + ' ' + (100 * detection.confidence).toFixed(0) + '%',
+        x + 2,
+        Math.max(12, y - 4)
+      );
     }
-    ctx.textAlign = 'left';
-    
-    return detectedTargets;
+
+    ctx.fillStyle = this.status.includes('unavailable') ? '#ffb703' : '#00f0ff';
+    const ageLabel = this.detections.length ? ' | boxes ' + Math.round(age) + ' ms old' : '';
+    ctx.fillText(this.status + ageLabel, 8, 14);
+    return this.detections;
   }
 }

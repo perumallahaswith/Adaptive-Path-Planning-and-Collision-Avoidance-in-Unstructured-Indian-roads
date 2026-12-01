@@ -14,6 +14,14 @@ htmlcov/
 tmp/
 output/
 
+# YOLO training inputs and generated hybrid datasets are local-only.  They can
+# contain third-party assets and the IVCNZ archive exceeds GitHub's regular
+# file-size limit; reproduce them with perception preparation scripts instead.
+datasets/perception_sources/
+datasets/perception_hybrid/
+datasets/perception_hybrid_mixed/
+datasets/perception_hybrid_sim/
+
 # MATLAB-generated files
 *.asv
 slprj/

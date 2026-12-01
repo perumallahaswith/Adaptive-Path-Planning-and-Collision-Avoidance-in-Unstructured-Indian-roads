@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse, JSONResponse
 from pydantic import BaseModel
+from perception.service import router as perception_router
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIMULATOR_DIR = os.path.join(BASE_DIR, "simulator")
@@ -27,6 +28,7 @@ app = FastAPI(
     description="Adaptive Path Planning and Collision Avoidance on Indian Unstructured Roads",
     version="2.0.0"
 )
+app.include_router(perception_router)
 
 app.add_middleware(
     CORSMiddleware,

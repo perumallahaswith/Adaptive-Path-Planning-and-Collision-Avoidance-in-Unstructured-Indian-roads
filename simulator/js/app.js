@@ -195,7 +195,7 @@ function init() {
   window.runScenarioSafetyProbe = runScenarioSafetyProbe;
   window.runInjectedHazardProbe = runInjectedHazardProbe;
 
-  // 5. Initialize Onboard ADAS Camera with YOLOv8 Detection Feed
+  // 5. Initialize the forward camera and optional local YOLOv8 display.
   cvHUD = new ComputerVisionHUD('cv-canvas');
 
   // 6. Load Initial Default Scenario (Cattle Crossing)
@@ -435,6 +435,7 @@ function switchScenario(scenarioId) {
   brain.lastGapCertificate = { safe: true, reason: 'Scenario reset', timeToClear: 0, blockingActor: null };
   lastPlanResult = null;
   resetRunSafety();
+  if (cvHUD) cvHUD.reset();
 
   // Sync 15-scenario dropdown
   const allSelect = document.getElementById('scenario-select-all');
@@ -676,8 +677,8 @@ function animate(timestamp) {
     // 6. Update Rain Particle System if in Rain Mode
     world.updateRain(egoVehicle.z);
 
-    // 7. Update Computer Vision ADAS Canvas & Get Detected Targets
-    const detectedTargets = cvHUD.render(egoVehicle, allActors, planResult.activeState, currentWeather);
+    // The planner continues to use the deterministic simulator sensor model.
+    const detectedTargets = cvHUD.render(egoVehicle, allActors, planResult.activeState, currentWeather, world);
 
     // 8. Update Telemetry History
     speedHistory.push(egoVehicle.speed * 3.6); // km/h
@@ -733,13 +734,13 @@ function animate(timestamp) {
     const chipLidarStatus = document.getElementById('chip-lidar-status');
     if (chipCamStatus && chipRadarStatus && chipLidarStatus) {
       if (currentWeather === 'RAIN') {
-        chipCamStatus.innerText = 'DEGRADED (48%)';
+        chipCamStatus.innerText = 'YOLO / RAIN';
         chipCamStatus.style.color = '#ffb703';
         chipRadarStatus.innerText = 'PRIMARY LOCK';
         chipRadarStatus.style.color = '#00f0ff';
         chipLidarStatus.innerText = 'ACTIVE FUSION';
       } else {
-        chipCamStatus.innerText = '60 FPS HDR';
+        chipCamStatus.innerText = cvHUD.status.includes('fine-tuned') ? 'YOLO FT / LOCAL' : 'YOLO / LOCAL';
         chipCamStatus.style.color = '';
         chipRadarStatus.innerText = 'DOPPLER LOCK';
         chipRadarStatus.style.color = '';
@@ -756,8 +757,8 @@ function animate(timestamp) {
     if (detectedAgentsList) {
       detectedAgentsList.innerHTML = detectedTargets.map(t => `
         <div class="detection-tag ${t.name.toLowerCase().replace(/[^a-z]/g, '')}">
-          <span><strong>${t.name}</strong></span>
-          <span>${t.dist.toFixed(1)}m | TTC: ${t.ttc < 10 ? t.ttc.toFixed(1) + 's' : 'SAFE'}</span>
+          <span><strong>${cvHUD.formatName(t.name)}</strong></span>
+          <span>${(t.confidence * 100).toFixed(0)}% confidence</span>
         </div>
       `).join('');
     }
